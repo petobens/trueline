@@ -1,4 +1,17 @@
 # shellcheck disable=SC2155,SC2148
+#---------------------+
+# Shell compatibility |
+#---------------------+
+# Everything below runs under both bash and zsh. Where the two shells differ the
+# code branches on _TRUELINE_ZSH; the bash paths are left exactly as upstream.
+if [[ -n "${ZSH_VERSION:-}" ]]; then
+    _TRUELINE_ZSH=1
+    zmodload zsh/parameter 2> /dev/null # $jobstates, used by the bg_jobs segment
+    autoload -Uz add-zsh-hook
+else
+    _TRUELINE_ZSH=
+fi
+
 #---------+
 # Helpers |
 #---------+
@@ -30,19 +43,31 @@ _trueline_content() {
     bg_c="$2"
     style="$(_trueline_font_style "$3")"
     content="$4"
-    esc_seq_start="\["
-    esc_seq_end="\]"
-    if [[ -n "$5" ]] && [[ "$5" == "vi" ]]; then
-        esc_seq_start="\1"
-        esc_seq_end="\2"
+    if [[ -n "$_TRUELINE_ZSH" ]]; then
+        # Zsh delimits non-printing regions with %{ %} and never expands \033 in
+        # a prompt, so the escape has to be a literal ESC byte. Note ${esc} must
+        # stay braced: $esc[0m would parse as a subscript.
+        esc=$'\e'
+        esc_seq_start='%{'
+        esc_seq_end='%}'
+    else
+        esc='\033'
+        esc_seq_start="\["
+        esc_seq_end="\]"
+        if [[ -n "$5" ]] && [[ "$5" == "vi" ]]; then
+            esc_seq_start="\1"
+            esc_seq_end="\2"
+        fi
     fi
-    output="$esc_seq_start\033[0m\033[38;2;$fg_c;"
+    output="$esc_seq_start${esc}[0m${esc}[38;2;$fg_c;"
     if [[ "$bg_c" != 'default_bg' ]]; then
         bg_c="${TRUELINE_COLORS[$bg_c]}"
         output+="48;2;$bg_c;"
     fi
-    output+="$style$esc_seq_end$content$esc_seq_start\033[0m$esc_seq_end"
-    echo "$output"
+    output+="$style$esc_seq_end$content$esc_seq_start${esc}[0m$esc_seq_end"
+    # printf, not echo: zsh's echo expands backslash escapes by default, which
+    # would eat the bash path's literal \[ and \033.
+    printf '%s\n' "$output"
 }
 
 _trueline_separator() {
@@ -92,8 +117,9 @@ _trueline_user_segment() {
         if [[ -z "$user" ]]; then
             user='root'
         fi
-        fg_color=${TRUELINE_USER_ROOT_COLORS[0]}
-        bg_color=${TRUELINE_USER_ROOT_COLORS[1]}
+        # ${a[@]:n:1} is 0-based in both shells, unlike ${a[n]}
+        fg_color="${TRUELINE_USER_ROOT_COLORS[@]:0:1}"
+        bg_color="${TRUELINE_USER_ROOT_COLORS[@]:1:1}"
     fi
     local has_ssh="$(_trueline_has_ssh)"
     if [[ -n "$has_ssh" ]]; then
@@ -106,7 +132,7 @@ _trueline_user_segment() {
         elif [ "$TRUELINE_USER_SHORTEN_HOSTNAME" = true ]; then
             user+="$(hostname -s)"
         else
-            user+="$HOSTNAME"
+            user+="${HOSTNAME:-$HOST}" # zsh populates HOST, not HOSTNAME
         fi
     fi
     local segment="$(_trueline_separator)"
@@ -260,12 +286,31 @@ _trueline_working_dir_segment() {
 
     local p="${PWD/#$HOME/${TRUELINE_SYMBOLS[working_dir_home]}}"
     local arr=
-    IFS='/' read -r -a arr <<< "$p"
+    local bold
+    if [[ -n "$_TRUELINE_ZSH" ]]; then
+        IFS='/' read -r -A arr <<< "$p" # zsh spells bash's read -a as read -A
+        # bash's read discards a single trailing empty field, zsh keeps it; that
+        # would split "/" into two fields and render the root dir as "/ ❯".
+        if [[ -z "${arr[-1]}" ]]; then
+            arr=("${(@)arr[1,-2]}")
+        fi
+        bold=$'%{\e[1m%}'
+    else
+        IFS='/' read -r -a arr <<< "$p"
+        bold='\[\033[1m\]'
+    fi
     local path_size="${#arr[@]}"
+    # Read the first two fields through the 0-based ${a[@]:n:1} slice so the same
+    # code works against zsh's 1-based ${a[n]}.
+    local head_="${arr[@]:0:1}"
+    local next_="${arr[@]:1:1}"
+    if [[ -z "$head_" ]]; then
+        head_='/'
+    fi
     if [[ "$path_size" -eq 1 ]]; then
-        local path_="\[\033[1m\]${arr[0]:=/}"
+        local path_="$bold$head_"
     elif [[ "$path_size" -eq 2 ]]; then
-        local path_="${arr[0]:=/}$wd_separator\[\033[1m\]${arr[+1]}"
+        local path_="$head_$wd_separator$bold$next_"
     else
         if [[ "$path_size" -gt 3 ]]; then
             if [[ "$TRUELINE_WORKING_DIR_ABBREVIATE_PARENT_DIRS" = true ]]; then
@@ -276,7 +321,7 @@ _trueline_working_dir_segment() {
         fi
         local curr=$(basename "$p")
         p=$(dirname "$p")
-        local path_="${p//\//$wd_separator}$wd_separator\[\033[1m\]$curr"
+        local path_="${p//\//$wd_separator}$wd_separator$bold$curr"
         if [[ "${p:0:1}" = '/' ]]; then
             path_="/$path_"
         fi
@@ -290,10 +335,17 @@ _trueline_bg_jobs_segment() {
     # Note: We clear terminated foreground job information by first calling
     # `jobs &>/dev/null' and then obtain the information of the currently running
     # jobs by `jobs -p'.
-    local bg_jobs=$(
-        jobs &> /dev/null
-        jobs -p | wc -l | sed 's/^ *//'
-    )
+    local bg_jobs
+    if [[ -n "$_TRUELINE_ZSH" ]]; then
+        # zsh gives a command substitution a fresh job table, so `jobs -p` there
+        # always reports zero; $jobstates is read in the current shell.
+        bg_jobs="${#jobstates}"
+    else
+        bg_jobs=$(
+            jobs &> /dev/null
+            jobs -p | wc -l | sed 's/^ *//'
+        )
+    fi
     if [[ ! "$bg_jobs" -eq 0 ]]; then
         local fg_color="$1"
         local bg_color="$2"
@@ -345,7 +397,11 @@ _trueline_newline_segment() {
         local newline_symbol="${TRUELINE_SYMBOLS[newline_root]}"
     fi
     local segment="$(_trueline_separator default_bg)"
-    segment+="\n"
+    if [[ -n "$_TRUELINE_ZSH" ]]; then
+        segment+=$'\n' # zsh prompts take a real newline, not a \n escape
+    else
+        segment+="\n"
+    fi
     segment+="$(_trueline_content "$fg_color" "$bg_color" "$font_style" "$newline_symbol")"
     PS1+="$segment"
     _trueline_record_colors "$fg_color" "$bg_color" "$font_style" true
@@ -367,7 +423,54 @@ _trueline_vimode_cursor_shape() {
     # shellcheck disable=SC2028
     echo "\1\e[$cursor_parameter q\2"
 }
+# Zsh has no readline mode strings, so the indicator cannot be handed to the line
+# editor the way bash does it. Instead both variants are built here and a
+# zle-keymap-select widget swaps the PS1 prefix when the keymap changes.
+_trueline_vimode_zsh_cursor() {
+    case "$1" in
+        under) print -n $'\e[4 q' ;;
+        vert) print -n $'\e[6 q' ;;
+        *) print -n $'\e[2 q' ;;
+    esac
+}
+_trueline_vimode_zsh_keymap_select() {
+    if [[ "$KEYMAP" == vicmd ]]; then
+        PS1="$_TRUELINE_VIMODE_CMD$_TRUELINE_PS1_BODY"
+        _trueline_vimode_zsh_cursor "$TRUELINE_VIMODE_CMD_CURSOR"
+    else
+        PS1="$_TRUELINE_VIMODE_INS$_TRUELINE_PS1_BODY"
+        _trueline_vimode_zsh_cursor "$TRUELINE_VIMODE_INS_CURSOR"
+    fi
+    zle reset-prompt
+}
+_trueline_vimode_zsh() {
+    if [[ "$TRUELINE_SHOW_VIMODE" != true ]]; then
+        _TRUELINE_VIMODE_INS=
+        _TRUELINE_VIMODE_CMD=
+        return
+    fi
+    bindkey -v
+    if [[ -z "$_TRUELINE_VIMODE_ZSH_READY" ]]; then
+        zle -N zle-keymap-select _trueline_vimode_zsh_keymap_select
+        _TRUELINE_VIMODE_ZSH_READY=1
+    fi
+    local seg_separator=${TRUELINE_SYMBOLS[segment_separator]}
+    local ins_fg="${TRUELINE_VIMODE_INS_COLORS_STYLE[@]:0:1}"
+    local ins_bg="${TRUELINE_VIMODE_INS_COLORS_STYLE[@]:1:1}"
+    local ins_style="${TRUELINE_VIMODE_INS_COLORS_STYLE[@]:2:1}"
+    _TRUELINE_VIMODE_INS="$(_trueline_content "$ins_fg" "$ins_bg" "$ins_style" " ${TRUELINE_SYMBOLS[vimode_ins]} ")"
+    _TRUELINE_VIMODE_INS+="$(_trueline_content "$ins_bg" "$_first_color_bg" bold "$seg_separator")"
+    local cmd_fg="${TRUELINE_VIMODE_CMD_COLORS_STYLE[@]:0:1}"
+    local cmd_bg="${TRUELINE_VIMODE_CMD_COLORS_STYLE[@]:1:1}"
+    local cmd_style="${TRUELINE_VIMODE_CMD_COLORS_STYLE[@]:2:1}"
+    _TRUELINE_VIMODE_CMD="$(_trueline_content "$cmd_fg" "$cmd_bg" "$cmd_style" " ${TRUELINE_SYMBOLS[vimode_cmd]} ")"
+    _TRUELINE_VIMODE_CMD+="$(_trueline_content "$cmd_bg" "$_first_color_bg" bold "$seg_separator")"
+}
 _trueline_vimode_segment() {
+    if [[ -n "$_TRUELINE_ZSH" ]]; then
+        _trueline_vimode_zsh
+        return
+    fi
     if [[ "$TRUELINE_SHOW_VIMODE" = true ]]; then
         if [[ ! -o vi ]]; then
             set -o vi
@@ -420,12 +523,28 @@ _trueline_cmd_duration_segment() {
         command rm -f "$TRUELINE_TIMESTAMP_FILE" 2> /dev/null
     }
 
-    trap _trueline_timestamp_cleanup EXIT
+    if [[ -n "$_TRUELINE_ZSH" ]]; then
+        # A trap set inside a zsh function is scoped to that function and fires
+        # on return, so it would never clean up at shell exit. zshexit is the
+        # hook that actually corresponds to bash's EXIT trap here.
+        add-zsh-hook zshexit _trueline_timestamp_cleanup
+    else
+        trap _trueline_timestamp_cleanup EXIT
+    fi
 
     # PS0 gets expanded after a command is read (just before execution)
     TRUELINE_TIMESTAMP_FILE="/tmp/trueline.user-${USER}.pid-$$.timestamp"
-    # shellcheck disable=SC2034,SC2016
-    PS0='$(date +%s > "$TRUELINE_TIMESTAMP_FILE")'
+    if [[ -n "$_TRUELINE_ZSH" ]]; then
+        # Zsh has no PS0; preexec is the equivalent "command was read, about to
+        # run" hook. add-zsh-hook ignores duplicate registrations.
+        function _trueline_preexec_timestamp {
+            date +%s > "$TRUELINE_TIMESTAMP_FILE"
+        }
+        add-zsh-hook preexec _trueline_preexec_timestamp
+    else
+        # shellcheck disable=SC2034,SC2016
+        PS0='$(date +%s > "$TRUELINE_TIMESTAMP_FILE")'
+    fi
 
     local duration=0
     if [ -e "$TRUELINE_TIMESTAMP_FILE" ]; then
@@ -493,6 +612,13 @@ _trueline_prompt_command() {
     PS1+=" " # non-breakable space
     _trueline_continuation_prompt
 
+    if [[ -n "$_TRUELINE_ZSH" ]] && [[ "$TRUELINE_SHOW_VIMODE" = true ]]; then
+        # Keep the bare prompt around so the keymap widget can re-prefix it.
+        _TRUELINE_PS1_BODY="$PS1"
+        PS1="$_TRUELINE_VIMODE_INS$PS1"
+        _trueline_vimode_zsh_cursor "$TRUELINE_VIMODE_INS_CURSOR"
+    fi
+
     unset _first_color_fg
     unset _first_color_bg
     unset _first_font_style
@@ -522,9 +648,17 @@ declare -A TRUELINE_COLORS_DEFAULT=(
 if [[ "${#TRUELINE_COLORS[@]}" -eq 0 ]]; then
     declare -A TRUELINE_COLORS=()
 fi
-for i in "${!TRUELINE_COLORS_DEFAULT[@]}"; do
-    if [[ ! "${TRUELINE_COLORS["$i"]+exists}" ]]; then
-        TRUELINE_COLORS["$i"]="${TRUELINE_COLORS_DEFAULT["$i"]}"
+# ${!assoc[@]} lists keys in bash; zsh spells the same thing ${(@k)assoc}.
+if [[ -n "$_TRUELINE_ZSH" ]]; then
+    _trueline_keys=("${(@k)TRUELINE_COLORS_DEFAULT}")
+else
+    _trueline_keys=("${!TRUELINE_COLORS_DEFAULT[@]}")
+fi
+# Note: the subscript must stay unquoted. Zsh keeps quotes written inside [ ] as
+# part of the key, so ["$i"] would store the key as "black" rather than black.
+for i in "${_trueline_keys[@]}"; do
+    if [[ ! "${TRUELINE_COLORS[$i]+exists}" ]]; then
+        TRUELINE_COLORS[$i]="${TRUELINE_COLORS_DEFAULT[$i]}"
     fi
 done
 unset TRUELINE_COLORS_DEFAULT
@@ -576,12 +710,18 @@ declare -A TRUELINE_SYMBOLS_DEFAULT=(
 if [[ "${#TRUELINE_SYMBOLS[@]}" -eq 0 ]]; then
     declare -A TRUELINE_SYMBOLS=()
 fi
-for i in "${!TRUELINE_SYMBOLS_DEFAULT[@]}"; do
-    if [[ ! "${TRUELINE_SYMBOLS["$i"]+exists}" ]]; then
-        TRUELINE_SYMBOLS["$i"]="${TRUELINE_SYMBOLS_DEFAULT["$i"]}"
+if [[ -n "$_TRUELINE_ZSH" ]]; then
+    _trueline_keys=("${(@k)TRUELINE_SYMBOLS_DEFAULT}")
+else
+    _trueline_keys=("${!TRUELINE_SYMBOLS_DEFAULT[@]}")
+fi
+for i in "${_trueline_keys[@]}"; do
+    if [[ ! "${TRUELINE_SYMBOLS[$i]+exists}" ]]; then
+        TRUELINE_SYMBOLS[$i]="${TRUELINE_SYMBOLS_DEFAULT[$i]}"
     fi
 done
 unset TRUELINE_SYMBOLS_DEFAULT
+unset _trueline_keys
 
 # Vimode
 if [[ -z "$TRUELINE_SHOW_VIMODE" ]]; then
@@ -640,7 +780,11 @@ fi
 #----------------+
 # PROMPT_COMMAND |
 #----------------+
-if ((BASH_VERSINFO[0] > 5 || BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1)); then
+if [[ -n "$_TRUELINE_ZSH" ]]; then
+    # precmd_functions is zsh's PROMPT_COMMAND. add-zsh-hook appends rather than
+    # replacing, so an existing precmd (e.g. an xterm title setter) still runs.
+    add-zsh-hook precmd _trueline_prompt_command
+elif ((BASH_VERSINFO[0] > 5 || BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1)); then
     # Bash 5.1 and above supports the PROMPT_COMMAND array
     PROMPT_COMMAND=${PROMPT_COMMAND-}
     PROMPT_COMMAND+=(_trueline_prompt_command)
